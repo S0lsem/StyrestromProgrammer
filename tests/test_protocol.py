@@ -232,6 +232,8 @@ class TestOpenPcan:
         t = seen['timing']
         assert t.nom_bitrate  == 500_000
         assert t.data_bitrate == 2_000_000
+        # A 1494X cannot be read at 87.5% (measured 2026-11-30).
+        assert t.nom_sample_point == pytest.approx(80.0, abs=1)
         assert t.f_clock in (80_000_000, 60_000_000, 40_000_000,
                              30_000_000, 24_000_000, 20_000_000)
 

@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -48,6 +49,30 @@ _NET_NAME_RE    = re.compile(r'\bName:\s*(\S.*)')
 _NET_SERIAL_RE  = re.compile(r'Serial number:\s*(\d+)')
 _NET_APPVER_RE  = re.compile(r'App Version:\s*(\S.*)')
 
+
+# The .NET flasher exits 16 for both of these, so the text is the only way to
+# tell "nothing answered" from "could not open the adapter". A busy adapter
+# prints BOTH lines — check in-use first.
+_HW_IN_USE_RE = re.compile(r'Hardware in use|HardwareInUse')
+_NO_DEVICE_RE = re.compile(r'No devices found')
+_HALF_READ_RE = re.compile(r'Serial number:\s*0\s*$', re.M)
+HALF_READ = (
+    'A module answered but its identity could not be read, so nothing was '
+    'written. Switch it off and on, and press Flash again.'
+)
+# A programmed CAN FD relay can only be caught as it powers up, and one normal
+# search listens for just 1.2 s. Waiting for its start message, with the 80%
+# sample point it needs (see protocol.open_pcan), found it first try in 3 of 3
+# power-ups on 2026-11-30; every other variant missed or half-read one.
+FD_BAUD = '500k:2000k'
+FD_TIMING = ('clk=80000000,psc=2,prop=0,seg1=63,seg2=16,sjw=16:'
+             'clk=80000000,psc=2,prop=0,seg1=15,seg2=4,sjw=4')
+FD_WAIT_MS = 6000
+ADAPTER_IN_USE = (
+    'The CAN adapter is in use by another program, so no module could be '
+    'searched for. Close PCAN-View, MRS Applics Studio or a second copy of '
+    'the programmer and try again.'
+)
 
 # ---------------------------------------------------------------------------
 # Result type
@@ -203,7 +228,8 @@ def run_flash(
     flasher_exe:  Optional[Path]               = None,
     extra_args:   tuple                        = (),
     retries:      int                          = 1,
-    net_baud:     Optional[str]                = None,
+    net_baud:     str | list[str] | None = None,
+    search_seconds: float = 0,
 ) -> FlashResult:
     """Run a flash via the MRS console flasher, retrying until a module is caught.
 
@@ -233,6 +259,9 @@ def run_flash(
                       ``A:B`` form selects CAN FD; ``--restart-module`` commands
                       a running module into the bootloader so no power-cycle is
                       needed. Success/failure comes from the process exit code.
+                      A list is tried in turn until a module answers.
+        search_seconds: Keep searching at least this long while the flasher
+                      reports that no module answered.
     """
     if not firmware.s19_text:
         raise ValueError('Firmware has no raw .s19 text — cannot flash.')
@@ -250,11 +279,12 @@ def run_flash(
         _s19_lines = [ln for ln in firmware.s19_text.splitlines() if ln.strip()]
         s19_path.write_bytes(('\n'.join(_s19_lines) + '\n').encode('ascii'))
 
-        if net_baud:
+        bauds = [net_baud] if isinstance(net_baud, str) else list(net_baud or [])
+        if bauds:
             exe = find_net_flasher()
             cmd = [
                 str(exe), 'device', 'upload', str(s19_path),
-                '--baudrate', net_baud,
+                '--baudrate', bauds[0],
                 '--driver', 'PCANBasic',
                 '--restart-module',
                 # Fast mode checks CRC per line, not per message — the flasher's
@@ -276,28 +306,69 @@ def run_flash(
 
         total   = max(1, retries)
         result  = FlashResult(success=False, exit_code=-1)
-        for attempt in range(1, total + 1):
+        start   = time.monotonic()
+        attempt = 0
+        attempt_cmd = cmd
+        while True:
+            attempt += 1
             if cancel_check():
                 break
-            if total > 1 and net_baud:
-                progress(0.0, f'Flashing module (attempt {attempt}/{total})…')
+            if bauds:
+                # Cycle through the candidate speeds, dropdown choice first.
+                baud = bauds[(attempt - 1) % len(bauds)]
+                attempt_cmd = list(cmd)
+                at = attempt_cmd.index('--baudrate') + 1
+                attempt_cmd[at] = baud
+                if baud == FD_BAUD:
+                    attempt_cmd[at] = FD_TIMING
+                    attempt_cmd += ['--await-module-start', str(FD_WAIT_MS)]
+                log.info('Flash attempt %d at %s', attempt, baud)
+                progress(0.0, f'Searching at {baud} — switch the module off '
+                              f'and on once…')
             elif total > 1:
                 progress(0.0, f'Searching for module — power-cycle it now '
                               f'(attempt {attempt}/{total})…')
             else:
                 progress(0.0, 'Starter flasher…')
 
-            result = _flash_attempt(exe, cmd, work_dir, progress,
+            result = _flash_attempt(exe, attempt_cmd, work_dir, progress,
                                     plc_found, log_line, cancel_check)
 
             if result.success:
+                break
+            # Found, but caught mid-restart: the flasher got no identity, so
+            # its compatibility check refused before writing anything. Worth
+            # another try (2026-11-30 10:33; the next attempt succeeded).
+            # Never answer this with --ignore-hw-check.
+            if _HALF_READ_RE.search(result.output) and not _PROGRESS_RE.search(result.output):
+                result.error_message = HALF_READ
+                if attempt < total or time.monotonic() - start < search_seconds:
+                    time.sleep(0.5)
+                    continue
                 break
             # A module WAS found but the flash itself failed (wrong article,
             # programming aborted, …) — retrying won't help, so surface it.
             if result.serial:
                 break
+            # Someone else has the adapter. Retrying cannot help, and letting
+            # it read as "no module" sends the operator to check the wiring.
+            if _HW_IN_USE_RE.search(result.output):
+                result.error_message = ADAPTER_IN_USE
+                break
             # Otherwise no module was caught this pass; loop so the operator
-            # can power-cycle again and we scan afresh.
+            # can power-cycle again and we scan afresh. Only "nothing found"
+            # earns the long search; any other error stops after *retries*.
+            if _NO_DEVICE_RE.search(result.output):
+                tried = ' and '.join(bauds) or '125k'
+                result.error_message = (
+                    f'No module answered at {tried}. Check power and CAN '
+                    f'wiring, and switch the module off and on once during '
+                    f'the search.')
+                if time.monotonic() - start < search_seconds:
+                    time.sleep(0.2)
+                    continue
+            if attempt >= total:
+                break
 
         if not result.success and not cancel_check():
             msg = result.error_message or f'Flasher exited with code {result.exit_code}'

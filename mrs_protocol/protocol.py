@@ -38,7 +38,13 @@ CAN_ID_PLC_DATA  = 0x1FFFFFF4   # PLC → PC  (memory read responses)
 BOOT_ACK            = bytes([0x00, 0x00])
 HANDSHAKE_TX_PREFIX = bytes([0x20, 0x10])
 HANDSHAKE_RX_PREFIX = bytes([0x21, 0x10])
-MEM_READ_PREFIX     = bytes([0x20, 0x03, 0x00])
+MEM_READ_PREFIX     = bytes([0x20, 0x03])   # + 16-bit address + length
+
+# S32K (CAN FD relay) bootloader, taken from the Applics Flasher V1.2.1 traces
+# of 2026-11-30: deselect everyone, select by the announced chip ID, reply 0x23.
+S32K_DESELECT  = bytes([0x20, 0x10, 0xFF, 0xFF, 0xFF, 0xFF])
+S32K_SELECT    = bytes([0x22, 0x10])
+S32K_SELECTED  = 0x23
 
 TIMEOUT_BOOT_ANNOUNCE = 30.0
 TIMEOUT_HANDSHAKE     = 2.0
@@ -103,12 +109,10 @@ class PartialScanError(ScanError):
     """The PLC *was* detected — its boot announcement arrived and we read its
     serial — but the identity read did not complete.
 
-    This is the expected outcome for CAN FD modules: their bootloader answers
-    the handshake in a CAN FD dialect our classical-CAN scan can't read, so
-    the handshake/memory read times out even though the module is present and
-    healthy. Such modules flash normally via the console flasher — Scan is only
-    an optional pre-flight. Carries the serial recovered from the boot
-    announcement so the UI can still show which unit was seen.
+    The module is present and flashes normally via the console flasher; Scan
+    is only an optional pre-flight. Carries the number recovered from the boot
+    announcement so the UI can still show which unit was seen (for a CAN FD
+    relay that is part of its chip ID, not its serial).
     """
     def __init__(self, serial: int, message: str) -> None:
         super().__init__(message)
@@ -149,7 +153,10 @@ def open_pcan(channel: str, bitrate: int, is_can_fd: bool = False,
         try:
             timing = BitTimingFd.from_sample_point(
                 f_clock=f_clock,
-                nom_bitrate=bitrate,    nom_sample_point=87.5,
+                # 80%, not the usual 87.5%: measured 2026-11-30 on a 1494X, an
+                # 87.5% receiver decodes none of its 500k:2000k frames, only
+                # stuff errors. 80% reads every one.
+                nom_bitrate=bitrate,    nom_sample_point=80.0,
                 data_bitrate=data_bitrate, data_sample_point=80.0,
             )
         except Exception as exc:      # this baud pair doesn't divide this clock
@@ -262,6 +269,10 @@ def scan_plc(
     unit, dropdown "Boot mode (125 kbit/s)"). Those announce themselves
     repeatedly, so a passive listener catches them.
 
+    Update 2026-11-30: a programmed 1494X running AB1.3.0 WAS scanned by
+    Applics at 500k:2000k, and the S32K handshake below comes from that trace.
+    The rest of this note is the older finding for passive listening.
+
     A *programmed* module cannot be scanned at any bit rate. It runs its
     firmware and has no reason to announce anything; the only way to reach it
     is to actively command it into the bootloader, which is what the .NET
@@ -278,29 +289,48 @@ def scan_plc(
     try:
         info = PLCInfo()
 
-        identity = _wait_boot_announcement(bus, timeout)
+        # Applics queues this before the module is powered, and CAN keeps
+        # resending it until the module acknowledges. A 1494X that got it
+        # announces type 0x10 (as in every Applics trace) instead of 0x11.
+        try:
+            _send(bus, CAN_ID_PC_TO_PLC, BOOT_ACK, (is_can_fd, is_can_fd))
+        except Exception as exc:   # noqa: BLE001 - best effort
+            log.debug('early boot ACK not sent: %s', exc)
+
+        announcement, fd = _wait_boot_announcement(bus, timeout)
+        identity = announcement[1:5]
         info.identity = identity
         # Serial is a 24-bit value in identity bytes 1..3
         # (e.g. 01 18 D7 → 0x118D7 → 71895).
         info.serial = (identity[1] << 16) | (identity[2] << 8) | identity[3]
-        log.info('PLC boot — serial: %d, identity: %s',
+        log.info('PLC boot — serial (chip ID on CAN FD relays): %d, identity: %s',
                  info.serial, identity.hex())
 
         # ACK the boot, then absorb the repeated announcement so the
         # PLC's bootloader settles into a steady state before handshake.
-        _send(bus, CAN_ID_PC_TO_PLC, BOOT_ACK)
-        try:
-            _recv(bus, CAN_ID_PLC_BOOT, timeout=2.0)
+        # S32K bootloaders announce only once, so waiting for a repeat would
+        # just burn the boot window.
+        s32k = is_s32k_announcement(announcement)
+        if not s32k:
             _send(bus, CAN_ID_PC_TO_PLC, BOOT_ACK)
-            _recv(bus, CAN_ID_PLC_BOOT, timeout=2.0)
-        except ScanError:
-            pass  # repeated announcement is best-effort
+            try:
+                _recv(bus, CAN_ID_PLC_BOOT, timeout=2.0)
+                _send(bus, CAN_ID_PC_TO_PLC, BOOT_ACK)
+                _recv(bus, CAN_ID_PLC_BOOT, timeout=2.0)
+            except ScanError:
+                pass  # repeated announcement is best-effort
 
         # From here on the PLC is confirmed present (we have its serial). A
         # timeout now means the identity read didn't complete — expected for
         # CAN FD modules — so surface it as a PartialScanError, not a hard
         # failure, so the UI can say "detected, just flash it".
         try:
+            if s32k:
+                _read_s32k(bus, identity, info, fd)
+                log.info('PLC Info: SN=%d article=%s rev=%s app=%s ver=%s',
+                         info.serial, info.article, info.revision,
+                         info.app_name, info.app_version)
+                return info
             _handshake(bus, identity)
 
             info.article     = _read_string(bus, [(0x14, 8), (0x1C, 4)])
@@ -333,13 +363,58 @@ def scan_plc(
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _wait_boot_announcement(bus, timeout: float) -> bytes:
+def is_s32k_announcement(data: bytes) -> bool:
+    """True for a CAN FD relay's boot announcement (type 0x10 or 0x11; the
+    classical modules use 0x00 or 0x01). Bytes 1-4 are then a chip ID, not the
+    year and serial."""
+    return len(data) >= 5 and data[0] in (0x10, 0x11)
+
+
+def _read_s32k(bus, identity: bytes, info: PLCInfo, fd: tuple) -> None:
+    for attempt in range(3):
+        _send(bus, CAN_ID_PC_TO_PLC, S32K_DESELECT, fd)
+        _send(bus, CAN_ID_PC_TO_PLC, S32K_SELECT + identity, fd)
+        try:
+            rx = _recv(bus, CAN_ID_PLC_TO_PC, timeout=0.5)
+        except ScanError:
+            if attempt == 2:
+                raise
+            continue
+        if rx[:5] == bytes([S32K_SELECTED]) + identity:
+            break
+    else:
+        raise ScanError('The module did not accept the handshake')
+
+    def text(*ranges) -> str:
+        return _read_string(bus, list(ranges), fd)
+
+    # 1 byte production year + 24-bit serial, e.g. 14 00 08 47 -> 2119.
+    sn = _read_mem(bus, 0x1B, 4, fd)
+    info.serial      = int.from_bytes(sn[1:4], 'big')
+    info.article     = text((0x35, 8), (0x3D, 8), (0x45, 8), (0x4D, 6))
+    info.revision    = text((0x7B, 2))
+    info.description = text((0x53, 8), (0x5B, 8), (0x63, 8), (0x6B, 8), (0x73, 8))
+    info.app_name    = text((0xF4, 8), (0xFC, 8), (0x104, 8), (0x10C, 6))
+    info.app_version = text((0xE0, 8), (0xE8, 8), (0xF0, 4))
+
+
+def _wait_boot_announcement(bus, timeout: float) -> tuple[bytes, tuple]:
+    """Return the announcement and whether it was (CAN FD, bit-rate switched),
+    so replies can be sent in the same frame format."""
     deadline = time.monotonic() + timeout
     errors = 0          # PCAN error frames: signal present, but undecodable
     valid  = 0          # frames that decoded cleanly, whatever their ID
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
-        msg = bus.recv(timeout=max(remaining, 0))
+        try:
+            msg = bus.recv(timeout=max(remaining, 0))
+        except Exception as exc:   # noqa: BLE001
+            # python-can raises while the controller is "error passive", which
+            # is normal until something on the bus acknowledges us.
+            log.debug('receive error while waiting for boot: %s', exc)
+            errors += 1
+            time.sleep(0.01)
+            continue
         if msg is None:
             continue
         if getattr(msg, 'is_error_frame', False):
@@ -349,7 +424,8 @@ def _wait_boot_announcement(bus, timeout: float) -> bytes:
         if msg.arbitration_id == CAN_ID_PLC_BOOT and len(msg.data) >= 8:
             data = bytes(msg.data)
             log.info('Boot announcement: %s', data.hex(' ').upper())
-            return data[1:5]
+            return data, (getattr(msg, 'is_fd', False),
+                          getattr(msg, 'bitrate_switch', False))
 
     # A burst of error frames with nothing decodable means the module IS
     # transmitting and we are listening at the wrong bit rate — a completely
@@ -377,9 +453,10 @@ def _wait_boot_announcement(bus, timeout: float) -> bytes:
     )
 
 
-def _send(bus, arb_id: int, data: bytes) -> None:
+def _send(bus, arb_id: int, data: bytes, fd: tuple = (False, False)) -> None:
     import can
-    msg = can.Message(arbitration_id=arb_id, data=data, is_extended_id=True)
+    msg = can.Message(arbitration_id=arb_id, data=data, is_extended_id=True,
+                      is_fd=fd[0], bitrate_switch=fd[1])
     bus.send(msg)
     log.debug('TX %08X  %s', arb_id, data.hex(' ').upper())
 
@@ -408,14 +485,14 @@ def _handshake(bus, identity: bytes) -> None:
                     expected.hex(), rx.hex())
 
 
-def _read_mem(bus, addr: int, length: int) -> bytes:
-    cmd = bytes([*MEM_READ_PREFIX, addr, length])
-    _send(bus, CAN_ID_PC_TO_PLC, cmd)
+def _read_mem(bus, addr: int, length: int, fd: tuple = (False, False)) -> bytes:
+    cmd = bytes([*MEM_READ_PREFIX, *addr.to_bytes(2, 'big'), length])
+    _send(bus, CAN_ID_PC_TO_PLC, cmd, fd)
     rx = _recv(bus, CAN_ID_PLC_DATA, timeout=TIMEOUT_MEM_READ)
     return rx[:length]
 
 
-def _read_string(bus, ranges: list) -> str:
-    parts = [_read_mem(bus, addr, length) for addr, length in ranges]
+def _read_string(bus, ranges: list, fd: tuple = (False, False)) -> str:
+    parts = [_read_mem(bus, addr, length, fd) for addr, length in ranges]
     text = b''.join(parts).decode('ascii', errors='ignore')
     return text.replace('\x00', '').strip()

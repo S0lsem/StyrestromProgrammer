@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Optional
@@ -82,6 +83,7 @@ def _is_empty_sw(text: str) -> bool:
     return (
         not t
         or 'NO PROG' in t
+        or 'NO SOFTWARE' in t   # a blank CAN FD relay
         or 'n/a' in t.lower()
         or '----V' in t
     )
@@ -1138,7 +1140,8 @@ class BatchListenerWorker(QObject):
         self._stop = True
 
     def run(self) -> None:
-        from mrs_protocol.protocol import CAN_ID_PLC_BOOT, open_pcan
+        from mrs_protocol.protocol import (
+            CAN_ID_PLC_BOOT, is_s32k_announcement, open_pcan)
         # Same open as detect_adapter()/scan_plc so a bus that Detect could
         # open is a bus the listener can open.
         try:
@@ -1154,13 +1157,22 @@ class BatchListenerWorker(QObject):
         serial = 0
         try:
             while not self._stop:
-                msg = bus.recv(timeout=0.5)
+                try:
+                    msg = bus.recv(timeout=0.5)
+                except Exception as exc:
+                    # python-can raises on e.g. "error passive". Escaping here
+                    # would leave the thread running with no listener in it.
+                    self.error.emit(f'CAN bus error while listening: {exc}')
+                    return
                 if msg is None:
                     continue
                 data = bytes(msg.data)
                 self.frame.emit('Rx', msg.arbitration_id, data)
                 if msg.arbitration_id == CAN_ID_PLC_BOOT and len(msg.data) >= 5:
-                    serial = (data[2] << 16) | (data[3] << 8) | data[4]
+                    # S32K (CAN FD) bootloaders announce a chip ID here, not
+                    # the serial; 0 means "seen, serial not known yet".
+                    serial = 0 if is_s32k_announcement(data) else (
+                        (data[2] << 16) | (data[3] << 8) | data[4])
                     break
         finally:
             try:
@@ -1233,6 +1245,11 @@ class _EventPostWorker(QObject):
 REFLASH_RETRIES = 40
 
 
+# How long Flash keeps looking for a module before giving up. Long enough to
+# reach over and power-cycle one; four quick tries were over in ~5 s.
+FLASH_SEARCH_SECONDS = 30
+
+
 class FlashWorker(QObject):
     progress   = pyqtSignal(float, str)
     plc_found  = pyqtSignal(object)   # SimpleNamespace(serial=str, label=str)
@@ -1240,12 +1257,10 @@ class FlashWorker(QObject):
     error      = pyqtSignal(str)
     cancelled  = pyqtSignal()
 
-    def __init__(self, firmware: Firmware, retries: int = 1,
-                 net_baud: Optional[str] = None) -> None:
+    def __init__(self, firmware: Firmware, bauds: list[str]) -> None:
         super().__init__()
         self._firmware = firmware
-        self._retries  = retries
-        self._net_baud = net_baud
+        self._bauds    = bauds
         self._cancel   = False
 
     def cancel(self) -> None:
@@ -1261,8 +1276,9 @@ class FlashWorker(QObject):
                 progress=self.progress.emit,
                 plc_found=_on_plc,
                 cancel_check=lambda: self._cancel,
-                retries=self._retries,
-                net_baud=self._net_baud,
+                retries=4,
+                net_baud=self._bauds,
+                search_seconds=FLASH_SEARCH_SECONDS,
             )
 
             if self._cancel:
@@ -2207,7 +2223,8 @@ class MainWindow(QMainWindow):
         # (drops Python refs while wrappers are still valid), then deleteLater
         # schedules C++ destruction. Without explicit deleteLater the Python
         # GC can race the Qt event loop and crash on pending signal slots.
-        self._batch_thread.finished.connect(self._on_batch_thread_finished)
+        thread = self._batch_thread
+        thread.finished.connect(lambda: self._on_batch_thread_finished(thread))
         self._batch_thread.finished.connect(self._batch_listener.deleteLater)
         self._batch_thread.finished.connect(self._batch_thread.deleteLater)
 
@@ -2220,8 +2237,15 @@ class MainWindow(QMainWindow):
         )
 
     @crashlog.guard
-    def _on_batch_thread_finished(self) -> None:
+    def _on_batch_thread_finished(self, thread) -> None:
         """Drop Python refs once the thread has fully exited.
+
+        *thread* is the one that finished. ``finished`` is queued, so when the
+        dropdown changes it arrives after the replacement listener has already
+        started. Clearing the refs regardless orphaned that new listener: it
+        held the PCAN channel with nothing able to stop it, every flash then
+        failed with "Hardware in use", and closing the app was a Qt fatal
+        (2026-11-30 09:46 and 09:49).
 
         This is only safe because the QThread is parented to the window, so
         Qt owns the C++ object and dropping our reference cannot destroy it.
@@ -2231,28 +2255,34 @@ class MainWindow(QMainWindow):
         answers that with qFatal(). Recorded 2026-08-31 19:59:23 as
         "QThread: Destroyed while thread '' is still running", from this slot.
         """
+        if thread is not self._batch_thread:
+            return   # an older listener; the current one is still in use
         self._batch_listener = None
         self._batch_thread = None
 
-    def _stop_batch_listener(self) -> None:
+    def _stop_batch_listener(self) -> bool:
+        """Stop the listener. False if it still holds the adapter."""
         if self._batch_listener is None:
-            return
+            return True
         self._batch_listener.request_stop()
         if self._thread_is_running(self._batch_thread):
             try:
                 self._batch_thread.quit()
-                self._batch_thread.wait(2000)
+                if not self._batch_thread.wait(2000):
+                    return False   # keep the refs so it can be stopped later
             except RuntimeError:
                 pass
         self._batch_listener = None
         self._batch_thread = None
+        return True
 
     @crashlog.guard
     def _on_batch_plc_detected(self, serial: int) -> None:
         # Ref cleanup happens via _on_batch_thread_finished — touching the
         # worker/thread refs here while signals are still in flight crashes
         # Qt.
-        self._append_log(f'Auto-detected PLC SN {serial} on boot — starting flash.')
+        name = f'PLC SN {serial}' if serial else 'CAN FD PLC'
+        self._append_log(f'Auto-detected {name} on boot — starting flash.')
         self._on_flash()
 
     @crashlog.guard
@@ -2304,12 +2334,18 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass   # already deleted by Qt — nothing to cancel
 
-        for thread in (self._flash_thread, self._scan_thread, self._dl_thread):
-            if not self._thread_is_running(thread):
-                continue
+        # Every QThread the window owns, not a hand-kept list: the adapter
+        # check, part list, update and batch threads used to be missed. They
+        # share one deadline so closing never takes longer than timeout_ms.
+        deadline = time.monotonic() + timeout_ms / 1000
+        threads = [t for t in self.findChildren(QThread)
+                   if self._thread_is_running(t)]
+        for thread in threads:
+            thread.quit()
+        for thread in threads:
             try:
-                thread.quit()
-                if not thread.wait(timeout_ms):
+                left = max(0, int((deadline - time.monotonic()) * 1000))
+                if not thread.wait(left):
                     thread.setParent(None)
                     self._abandoned.append(thread)
             except RuntimeError:
@@ -2360,7 +2396,14 @@ class MainWindow(QMainWindow):
 
         # If the batch listener is running, stop it — the flasher needs
         # exclusive PCAN access. We'll restart it after this flash completes.
-        self._stop_batch_listener()
+        if not self._stop_batch_listener():
+            self._append_log('The batch listener still holds the adapter.')
+            QMessageBox.warning(
+                self, 'Adapter in use',
+                'The batch listener has not released the CAN adapter yet.\n\n'
+                'Wait a few seconds and press Flash again.',
+            )
+            return
 
         module_name  = self._module_combo.currentText()
         channel      = self._detected_channel
@@ -2375,7 +2418,12 @@ class MainWindow(QMainWindow):
         # classical), or 500k:2000k (CAN FD). --restart-module drops a running
         # module into the bootloader so it's caught at its app baud.
         net_baud = describe_baud(cfg['bitrate'], cfg['can_fd'], cfg['data_bitrate'])
-        retries = 4
+        # A 1494X relay answers at 125k while blank and at 500k:2000k once it
+        # runs our firmware, and the operator cannot see which — so search
+        # both, starting with the dropdown's choice.
+        bauds = [net_baud]
+        if self._loaded_part_name.startswith('1494X'):
+            bauds += [b for b in ('125k', '500k:2000k') if b != net_baud]
 
         self._last_plc_info = None
         self._flashing = True
@@ -2386,11 +2434,11 @@ class MainWindow(QMainWindow):
         self._status_label.setText('Starter flasher…')
         self._append_log(f'Starting flash — module: {module_name}  channel: {channel}')
         self._append_log(
-            f'Flashing at {net_baud} (restart-module). Programmed module: keep '
-            'it powered. Blank module: power-cycle to catch the boot. Stop to abort.'
+            f'Searching at {" and ".join(bauds)} for {FLASH_SEARCH_SECONDS} s. '
+            'Switch the module off and on once, then leave it. Stop to abort.'
         )
 
-        self._flash_worker = FlashWorker(firmware, retries=retries, net_baud=net_baud)
+        self._flash_worker = FlashWorker(firmware, bauds)
         self._flash_thread = QThread(self)
         self._flash_worker.moveToThread(self._flash_thread)
 
@@ -2573,7 +2621,7 @@ class MainWindow(QMainWindow):
         crashlog.attempt(
             self, 'write the flash log', write_entry,
             part=part, module=module, channel=self._detected_channel,
-            success=False, error_msg=tb[:200],
+            success=False, error_msg=tb[:4000],
             distributor=self._distributor(), operator=self._operator(),
         )
 
